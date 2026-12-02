@@ -84,7 +84,8 @@ export async function runWorkspaceVerification() {
     check(input.value === '2' && saved === 9, 'Confirmed reset stages the value without saving the custom form');
     const mainInput = sheet.element.querySelector(`[name="${settingId}"]`);
     mainInput.value = '8'; mainInput.dispatchEvent(new Event('input', { bubbles: true }));
-    for (let attempt = 0; attempt < 12 && sheet.element.querySelector('.improved-options button').disabled; attempt++) await pause(250);
+    const mainRow = mainInput.closest('.form-group');
+    for (let attempt = 0; attempt < 12 && !mainRow.querySelector('.improved-badges [aria-label="Unsaved change"]'); attempt++) await pause(250);
     sheet.element.querySelector('.improved-options button').click(); await pause(600);
     const modulePreview = document.querySelector('dialog[open] .improved-reset-preview');
     check(modulePreview?.textContent.includes('Workspace main limit: 8 → 2'), 'Module reset includes editable settings hidden by the active search');

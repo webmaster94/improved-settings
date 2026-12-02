@@ -8,7 +8,7 @@ A Foundry VTT module for v13 and v14. It adds separate module and setting search
 - **Settings**, on the right, searches labels, descriptions, field names, and rendered choice labels. Words can occur in any order. Search is literal, ignores case and accents, and matches inside words.
 - A highlighted menu button leads to matching descriptions or controls inside that window.
 - Open the button, then choose a highlighted tab or subtab. Matching controls remain visible under each tab. Changing the main search updates the open windows.
-- Windows open beside Game Settings and switch sides when you move it. They shrink to available space and scroll when needed. If neither side has enough space for a usable window, some overlap is unavoidable.
+- **Place settings windows beside Game Settings** defaults to **Once**. A newly opened window is placed beside its launcher if there is room at its natural size. A window opened from another settings window is offset if it cannot fit beside it. **Follow** keeps new windows next to their launcher as it moves. Drag or resize a window to release it until you reopen it. **Off** uses Foundry's position. Choosing a mode applies it immediately. Search works in all three modes, including for registered menus that were already open.
 - Standard DialogV2 settings forms also allow you to keep typing in the main search.
 - Clear either filter with its × button or Escape. Ctrl/Cmd+F inside Game Settings focuses the settings search. Enter in either search field does not submit the settings form.
 

@@ -1,10 +1,15 @@
-import { matches, beside } from "./search.js";
+import { matches } from "./search.js";
+import { canAdopt, placementFor, shouldPlace } from "./placement.js";
 import { elementOf, collectRows, rowText, WindowFilter, registerControlAdapter } from "./dom.js";
 import { MenuIndex } from "./index.js";
 import { SettingWorkspace } from "./workspace.js";
 
 const ID = "improved-settings";
+const PLACEMENT_SETTING = "windowPlacement";
+const PLACEMENT_KEY = `${ID}.${PLACEMENT_SETTING}`;
+const LAUNCH_TIMEOUT = 150;
 let installed;
+let onPlacementChange;
 
 /** Install is also callable for a temporary, reload-removable verification session. */
 export function install() {
@@ -14,9 +19,25 @@ export function install() {
   SettingsConfig.DEFAULT_OPTIONS.position.width = Math.max(defaultWidth, 1040);
   const controllers = new Map();
   const children = new Map();
+  const launches = new WeakMap();
   const hooks = [];
   let pending = null;
+  let pendingTimer;
+  let placementMode = "once";
   let disposed = false;
+  if (!game.settings.settings.has(PLACEMENT_KEY)) {
+    game.settings.register(ID, PLACEMENT_SETTING, {
+      name: "Place settings windows beside Game Settings",
+      hint: "Applies as soon as you choose a mode.",
+      scope: "client",
+      config: true,
+      type: String,
+      choices: { off: "Off", once: "Once", follow: "Follow" },
+      default: "once",
+      onChange: mode => onPlacementChange?.(mode)
+    });
+  }
+  onPlacementChange = changePlacement;
   const pendingReloads = new Map();
   const index = new MenuIndex({
     game, document,
@@ -78,20 +99,80 @@ export function install() {
     return { wrapper, input };
   }
 
-  function menuKey(button, root) {
+  function menuKey(button) {
     if (game.settings.menus.has(button.dataset.key)) return button.dataset.key;
     const category = button.closest("[data-category]")?.dataset.category ?? "custom";
     const identity = button.dataset.action || button.name || button.id || button.textContent.trim();
     return `observed:${category}:${identity}`;
   }
 
+  function openApps() {
+    return [...foundry.applications.instances.values(), ...Object.values(ui.windows ?? {})];
+  }
+
+  function clearLaunch() {
+    clearTimeout(pendingTimer);
+    pending = null;
+  }
+
   function captureButton(event, owner, source) {
-    const button = event.target.closest('button, a[data-action], [role="button"]');
+    clearLaunch();
+    const button = event.target.closest?.('button, a[data-action], [role="button"]');
     if (!button || button.closest('[data-improved-ui], header, footer, nav, [role="tablist"]')) return;
     if (button.hasAttribute("aria-controls") || button.dataset.contentId) return;
     if (button.type === "submit" || button.type === "reset" || button.dataset.tab || button.dataset.action === "resetDefaults") return;
-    pending = { owner, source, key: source === owner.app ? menuKey(button, owner.root) : children.get(source)?.key,
-      type: game.settings.menus.get(button.dataset.key)?.type, expires: Date.now() + 5000 };
+    const picker = button.closest("file-picker");
+    pending = {
+      owner, source, event,
+      key: source === owner.app ? menuKey(button) : children.get(source)?.key,
+      type: game.settings.menus.get(button.dataset.key)?.type,
+      picker, pickerBefore: picker?.picker,
+      existing: new Set(openApps()),
+      expires: performance.now() + LAUNCH_TIMEOUT
+    };
+    pendingTimer = setTimeout(clearLaunch, LAUNCH_TIMEOUT);
+  }
+
+  // Claim the render before Foundry awaits the window's contents. A file picker
+  // can also render after the click handler waits for the directory listing.
+  function trackRender(prototype) {
+    if (!prototype?.render) return () => {};
+    const original = prototype.render;
+    function render(...args) {
+      let launch;
+      if ((args[0] === true || args[0]?.force) && pending?.expires > performance.now()
+          && pending.owner.root?.isConnected && canAdopt(this, pending)) {
+        const { owner, source, key } = pending;
+        launch = { owner, source, key, rendering: true };
+        launches.set(this, launch);
+        clearLaunch();
+      }
+      let result;
+      try { result = original.apply(this, args); }
+      catch (error) { if (launch) launches.delete(this); throw error; }
+      if (launch && typeof result?.then === "function") {
+        // ApplicationV2 applies its initial position after the render hook.
+        void result.then(() => {
+          launch.rendering = false;
+          if (launches.has(this) && this.rendered) rendered(this);
+          launches.delete(this);
+          const child = children.get(this);
+          if (child?.source === launch.source) child.owner.schedulePlacement();
+        }, () => launches.delete(this));
+      } else if (launch) launch.rendering = false;
+      return result;
+    }
+    prototype.render = render;
+    return () => { if (prototype.render === render) prototype.render = original; };
+  }
+
+  function changePlacement(mode) {
+    for (const child of children.values()) {
+      if (mode === "once" && placementMode === "off") child.oncePending = true;
+      if (mode === "off") elementOf(child.app)?.removeAttribute("data-improved-side");
+    }
+    placementMode = mode;
+    for (const child of children.values()) place(child);
   }
 
   class SettingsController {
@@ -101,8 +182,10 @@ export function install() {
       this.moduleQuery = "";
       this.mode = 'all';
       this.applying = false;
-      this.onPosition = () => this.dockChildren();
+      placementMode = game.settings.get(ID, PLACEMENT_SETTING);
+      this.onPosition = () => this.schedulePlacement();
       app.addEventListener("position", this.onPosition);
+      window.addEventListener("resize", this.onPosition);
     }
 
     mount() {
@@ -175,6 +258,11 @@ export function install() {
       main.prepend(toolbar);
       this.abort = new AbortController();
       this.root.addEventListener("click", event => captureButton(event, this, this.app), { capture: true, signal: this.abort.signal });
+      this.root.addEventListener("change", event => {
+        // A reset preview stages values with synthetic events for the regular Save action.
+        if (!event.isTrusted || event.target.name !== PLACEMENT_KEY) return;
+        void game.settings.set(ID, PLACEMENT_SETTING, event.target.value).catch(error => ui.notifications.error(error));
+      }, { signal: this.abort.signal });
       this.root.addEventListener("keydown", event => {
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
           event.preventDefault(); event.stopPropagation(); this.settingBox.input.focus(); this.settingBox.input.select();
@@ -214,7 +302,7 @@ export function install() {
           for (const row of rows) {
             const launcher = 'button[type="button"], button[data-action], button[data-key], a[data-action], [role="button"]';
             const button = row.matches(launcher) ? row : [...row.querySelectorAll(launcher)].find(el => !el.closest('[data-improved-ui]'));
-            const key = button ? menuKey(button, this.root) : null;
+            const key = button ? menuKey(button) : null;
             const deepRecords = key ? workspace.records().filter(record => record.menuKey === key && workspace.accepts(record.row, record.state.app, this.mode) && matches(record.text, this.query)) : [];
             const favoriteMatch = key && this.mode === 'favorites' && [...workspace.favorites.values()].some(location => location.menuKey === key && matches(`${location.label} ${location.key}`, this.query));
             const deepMatch = button ? this.mode === 'all' ? index.hits(key, this.query) : deepRecords.length + Number(!!favoriteMatch) : 0;
@@ -322,7 +410,7 @@ export function install() {
       if (location.menuKey) {
         target = [...children.values()].find(child => child.owner === this && child.key === location.menuKey);
         if (!target) {
-          const button = [...this.root.querySelectorAll('button[data-key], button[data-action], a[data-action]')].find(button => menuKey(button, this.root) === location.menuKey);
+          const button = [...this.root.querySelectorAll('button[data-key], button[data-action], a[data-action]')].find(button => menuKey(button) === location.menuKey);
           if (!button) { ui.notifications.warn('The saved configuration window is not currently available.'); return false; }
           button.click();
           for (let attempt = 0; attempt < 40 && !target; attempt++) { await new Promise(resolve => setTimeout(resolve, 50)); target = [...children.values()].find(child => child.owner === this && child.key === location.menuKey); }
@@ -351,11 +439,11 @@ export function install() {
       return !!record;
     }
 
-    dockChildren() {
-      if (this.dockFrame) return;
-      this.dockFrame = setTimeout(() => {
-        this.dockFrame = null;
-        for (const child of children.values()) if (child.owner === this) dock(child);
+    schedulePlacement() {
+      if (placementMode === "off" || this.placementTimer) return;
+      this.placementTimer = setTimeout(() => {
+        this.placementTimer = null;
+        for (const child of children.values()) if (child.owner === this) place(child);
       }, 16);
     }
 
@@ -364,30 +452,39 @@ export function install() {
       this.observer?.disconnect();
       clearTimeout(this.updateTimer);
       this.app.removeEventListener("position", this.onPosition);
-      if (this.dockFrame) clearTimeout(this.dockFrame);
+      window.removeEventListener("resize", this.onPosition);
+      clearTimeout(this.placementTimer);
+      this.windowObserver?.disconnect();
       for (const [app, child] of children) if (child.owner === this) { cleanupChild(child); children.delete(app); }
       controllers.delete(this.app);
       workspace.detach(this.app);
-      if (pending?.owner === this) pending = null;
+      if (pending?.owner === this) clearLaunch();
     }
   }
 
-  function dock(child) {
+  function place(child) {
+    if (child.launch?.rendering || !shouldPlace(child, placementMode)) return;
     const root = elementOf(child.app);
-    const parent = child.owner.root;
-    if (!root?.isConnected || !parent?.isConnected || child.app.minimized || child.owner.app.minimized) return;
+    const parent = elementOf(child.source);
+    if (!root?.isConnected || !parent?.isConnected || child.app.minimized || child.source.minimized) return;
     if (root.ownerDocument !== parent.ownerDocument) return;
     const bounds = root.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
-    const scale = bounds.width / root.offsetWidth || 1;
-    child.natural ??= { width: bounds.width, height: bounds.height };
+    child.oncePending = false;
     const view = root.ownerDocument.defaultView;
-    const position = beside(parent.getBoundingClientRect(), child.natural, { width: view.innerWidth, height: view.innerHeight });
-    child.docking = true;
-    try {
-      child.app.setPosition({ left: position.left, top: position.top, width: position.width / scale, height: position.height / scale });
-    } finally { child.docking = false; }
-    root.dataset.improvedSide = position.side;
+    const position = placementFor(parent.getBoundingClientRect(), bounds,
+      { width: view.innerWidth, height: view.innerHeight }, { nested: child.source !== child.owner.app });
+    if (!position) {
+      root.removeAttribute("data-improved-side");
+      return;
+    }
+    const { side, left, top } = position;
+    if (Math.abs(bounds.left - left) > 0.5 || Math.abs(bounds.top - top) > 0.5) {
+      child.placing = true;
+      try { child.app.setPosition({ left, top }); }
+      finally { child.placing = false; }
+    }
+    root.dataset.improvedSide = side;
   }
 
   function updateChild(child) {
@@ -438,7 +535,6 @@ export function install() {
   function cleanupChild(child) {
     child.observer?.disconnect();
     clearTimeout(child.timer);
-    clearTimeout(child.dockTimer);
     child.app.removeEventListener?.("position", child.onPosition);
     child.abort?.abort();
     child.filter?.clear();
@@ -449,52 +545,92 @@ export function install() {
     root?.removeAttribute("data-improved-side");
   }
 
+  function mountChild(child, root) {
+    if (child.root === root) return;
+    child.abort?.abort();
+    child.root = root;
+    child.abort = new AbortController();
+    const options = { capture: true, signal: child.abort.signal };
+    root.addEventListener("click", event => captureButton(event, child.owner, child.app), options);
+    const view = root.ownerDocument.defaultView;
+    let pointer;
+    root.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      const header = event.target.closest(".window-header");
+      const resize = event.target.closest(".window-resize-handle, .window-resizable-handle");
+      if (!resize && (!header || event.target.closest(".header-control, .header-button, button, a, input"))) return;
+      pointer = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    }, options);
+    view.addEventListener("pointermove", event => {
+      if (pointer?.id !== event.pointerId) return;
+      if (!(event.buttons & 1)) { pointer = null; return; }
+      if (pointer.x === event.clientX && pointer.y === event.clientY) return;
+      child.userMoved = true;
+      root.removeAttribute("data-improved-side");
+      child.owner.schedulePlacement();
+    }, options);
+    const release = event => { if (pointer?.id === event.pointerId) pointer = null; };
+    view.addEventListener("pointerup", release, options);
+    view.addEventListener("pointercancel", release, options);
+  }
+
+  function linkChild(app, owner, key, launch = null) {
+    const child = { app, owner, key, launch, source: launch?.source, oncePending: !!launch };
+    child.onPosition = () => { if (!child.placing) owner.schedulePlacement(); };
+    app.addEventListener?.("position", child.onPosition);
+    children.set(app, child);
+    return child;
+  }
+
+  function claimedLaunch(app) {
+    const launch = launches.get(app);
+    if (!launch || controllers.get(launch.owner.app) !== launch.owner) return null;
+    if (launch.source !== launch.owner.app && children.get(launch.source)?.owner !== launch.owner) return null;
+    return launch;
+  }
+
   function rendered(app) {
     if (app instanceof SettingsConfig) {
       let controller = controllers.get(app);
-      if (!controller) { controller = new SettingsController(app); controllers.set(app, controller); }
+      const opening = !controller;
+      if (opening) {
+        controller = new SettingsController(app);
+        controllers.set(app, controller);
+        // Some subclasses suppress the generic render hook. Catch their first insertion.
+        controller.windowObserver = new MutationObserver(records => {
+          for (const record of records) for (const node of record.addedNodes) {
+            if (node.nodeType !== 1 || !node.matches(".application, .window-app")) continue;
+            const added = openApps().find(app => elementOf(app) === node);
+            if (added && !children.has(added) && claimedLaunch(added)) rendered(added);
+          }
+        });
+        controller.windowObserver.observe(document.body, { childList: true });
+      }
       controller.mount();
-      for (const existing of foundry.applications.instances.values()) {
-        if (existing !== app && existing.rendered && !(existing instanceof SettingsConfig) && !children.has(existing)) rendered(existing);
+      if (opening) for (const existing of openApps()) {
+        if (!existing.rendered || existing.document || existing instanceof SettingsConfig || children.has(existing)) continue;
+        const menus = [...game.settings.menus].filter(([, menu]) => index.permitted(menu) && existing instanceof menu.type);
+        if (menus.length !== 1) continue;
+        linkChild(existing, controller, menus[0][0]);
+        rendered(existing);
       }
       return;
     }
+    const root = elementOf(app);
+    if (!root?.isConnected || app.document) return;
     let child = children.get(app);
     if (!child) {
-      let link;
-      const root = elementOf(app);
-      const redirectedForm = root && !app.document && collectRows(root).length > 0;
-      if (pending && Date.now() < pending.expires && pending.owner.root.isConnected && (!pending.type || app instanceof pending.type || redirectedForm)) {
-        link = pending;
-        pending = null;
-      } else {
-        // Also recognize a registered menu opened through a module's own shortcut.
-        const candidates = [...game.settings.menus].filter(([, menu]) => index.permitted(menu) && app instanceof menu.type);
-        const menu = candidates.length === 1 ? candidates[0] : null;
-        const owner = [...controllers.values()].find(controller => controller.root?.isConnected);
-        if (menu && owner) link = { key: menu[0], owner };
-      }
-      if (!link) return;
-      child = { app, key: link.key, owner: link.owner };
-      child.onPosition = () => {
-        if (child.docking) return;
-        const bounds = elementOf(app)?.getBoundingClientRect();
-        if (bounds?.height && child.natural) child.natural.height = bounds.height;
-        clearTimeout(child.dockTimer);
-        child.dockTimer = setTimeout(() => { if (children.has(app)) dock(child); }, 0);
-      };
-      app.addEventListener?.("position", child.onPosition);
-      children.set(app, child);
+      const launch = claimedLaunch(app);
+      if (!launch) return;
+      launches.delete(app);
+      child = linkChild(app, launch.owner, launch.key, launch);
     }
-    child.abort?.abort();
+    mountChild(child, root);
     workspace.invalidate(app);
     if (child.filter) child.filter.records = undefined;
-    child.abort = new AbortController();
-    elementOf(app)?.addEventListener("click", event => captureButton(event, child.owner, app), { capture: true, signal: child.abort.signal });
     updateChild(child);
     child.owner.apply();
-    // Run after Foundry applies any final render position and auto-height.
-    setTimeout(() => { if (children.has(app)) dock(child); }, 0);
+    child.owner.schedulePlacement();
   }
 
   // Patch only SettingsConfig. CategoryBrowser is shared with unrelated applications.
@@ -511,7 +647,7 @@ export function install() {
   const originalDialogRender = DialogV2.prototype._onFirstRender;
   function dialogRender(...args) {
     const root = elementOf(this);
-    const linked = children.has(this) || (pending && Date.now() < pending.expires && pending.owner.root?.isConnected);
+    const linked = children.has(this) || claimedLaunch(this);
     // A settings form in the browser's modal top layer would block the shared search.
     // Choose non-modal display before its first show, preserving dialog callbacks.
     if (linked && this.options.modal && root?.tagName === "DIALOG" && collectRows(root).length) {
@@ -521,12 +657,19 @@ export function install() {
     return originalDialogRender.apply(this, args);
   }
   DialogV2.prototype._onFirstRender = dialogRender;
+  const restoreRenderV2 = trackRender(foundry.applications.api.ApplicationV2.prototype);
+  const restoreRenderV1 = trackRender(foundry.appv1?.api?.Application?.prototype);
   const on = (name, fn) => hooks.push([name, Hooks.on(name, fn)]);
   on("renderSettingsConfig", rendered);
   on("renderApplicationV2", app => { if (!(app instanceof SettingsConfig)) rendered(app); });
   on("renderApplication", rendered);
   on("closeSettingsConfig", app => controllers.get(app)?.close());
-  const closed = app => { const child = children.get(app); if (child) { cleanupChild(child); children.delete(app); } };
+  const closed = app => {
+    launches.delete(app);
+    if (pending?.source === app) clearLaunch();
+    const child = children.get(app);
+    if (child) { cleanupChild(child); children.delete(app); }
+  };
   on("closeApplicationV2", closed);
   on("closeApplication", closed);
   const savedSetting = key => {
@@ -537,22 +680,8 @@ export function install() {
   on('updateSetting', (document, changes) => { if (Object.hasOwn(changes, 'value')) savedSetting(document.key); });
   on('createSetting', document => savedSetting(document.key));
   on('clientSettingChanged', key => savedSetting(key));
-  const resized = () => { for (const controller of controllers.values()) controller.dockChildren(); };
-  window.addEventListener("resize", resized);
-  // A subclass may set BASE_APPLICATION and suppress the generic Foundry render hook.
-  // Observe only top-level window insertions, and only inspect apps while Settings is open.
-  const windowObserver = new MutationObserver(records => {
-    if (!controllers.size || !records.some(record => record.addedNodes.length)) return;
-    for (const record of records) for (const node of record.addedNodes) {
-      if (node.nodeType !== 1 || !node.matches('.application, .window-app')) continue;
-      const app = foundry.applications.instances.get(node.id) ?? Object.values(ui.windows ?? {}).find(app => elementOf(app) === node);
-      if (app && !controllers.has(app) && !children.has(app)) rendered(app);
-    }
-  });
-  windowObserver.observe(document.body, { childList: true });
-
   installed = {
-    version: "0.2.3",
+    version: "0.2.4",
     registerControlAdapter(id, adapter) {
       const remove = registerControlAdapter(id, adapter);
       for (const app of workspace.windows.keys()) workspace.invalidate(app);
@@ -584,11 +713,12 @@ export function install() {
     },
     uninstall() {
       disposed = true;
+      onPlacementChange = undefined;
       if (SettingsConfig.DEFAULT_OPTIONS.position.width === Math.max(defaultWidth, 1040)) SettingsConfig.DEFAULT_OPTIONS.position.width = defaultWidth;
       clearTimeout(refreshTimer);
       for (const [name, id] of hooks) Hooks.off(name, id);
-      window.removeEventListener("resize", resized);
-      windowObserver.disconnect();
+      restoreRenderV1();
+      restoreRenderV2();
       for (const controller of controllers.values()) {
         controller.close();
         const root = controller.root;
